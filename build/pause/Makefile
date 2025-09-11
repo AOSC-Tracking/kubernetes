@@ -14,14 +14,14 @@
 
 .PHONY: all container clean orphan all-push push-manifest
 
-REGISTRY ?= staging-k8s.gcr.io
+REGISTRY ?= 192.168.122.1:5000
 IMAGE = $(REGISTRY)/pause
 
 TAG ?= 3.10.1
 REV = $(shell git describe --contains --always --match='v*')
 
 # Architectures supported: amd64, arm, arm64, ppc64le and s390x
-ARCH ?= amd64
+ARCH ?= loong64
 # Operating systems supported: linux, windows
 OS ?= linux
 
@@ -35,20 +35,14 @@ BASE.linux := scratch
 BASE.windows := mcr.microsoft.com/oss/kubernetes/windows-pause-image-base:v0.4.1@sha256:37cc10768383b55611d724a05eb18564cb5184c89b0c2faa7d4eff63475092df
 BASE := ${BASE.${OS}}
 
-JQ_IMAGE := ghcr.io/jqlang/jq@sha256:a186dcd84a1e28bb48cdf3d7768b890d08621a87bb651fadb7db6815a6bf5ad5
-
-ALL_OS = linux windows
-ALL_ARCH.linux = amd64 arm arm64 ppc64le s390x
+ALL_OS = linux
+ALL_ARCH.linux = loong64
 ALL_OS_ARCH.linux = $(foreach arch, ${ALL_ARCH.linux}, linux-$(arch))
-ALL_ARCH.windows = amd64
-# ALL_OSVERSIONS lists all os.versions in BASE.windows.
-ALL_OSVERSIONS.windows := $(shell docker manifest inspect ${BASE.windows} | docker run --rm -i ${JQ_IMAGE} '.manifests | .[] | .platform."os.version"' | tr -d '"')
-ALL_OS_ARCH.windows = $(foreach arch, $(ALL_ARCH.windows), $(foreach osversion, ${ALL_OSVERSIONS.windows}, windows-$(arch)-${osversion}))
 ALL_OS_ARCH = $(foreach os, $(ALL_OS), ${ALL_OS_ARCH.${os}})
 
 CFLAGS = -Os -Wall -Werror -static -DVERSION=v$(TAG)-$(REV)
-KUBE_CROSS_IMAGE ?= registry.k8s.io/build-image/kube-cross
-KUBE_CROSS_VERSION ?= $(shell cat ../build-image/cross/VERSION)
+KUBE_CROSS_IMAGE ?= lcr.loongnix.cn/kubernetes-build-image/kube-cross
+KUBE_CROSS_VERSION = latest
 
 # NOTE(claudiub): The Windows pause image also requires the wincat binary we're compiling for the
 # port-forwarding scenarios. If it's no longer necessary, it can be removed.
@@ -73,6 +67,7 @@ TRIPLE.linux-arm := arm-linux-gnueabihf
 TRIPLE.linux-arm64 := aarch64-linux-gnu
 TRIPLE.linux-ppc64le := powerpc64le-linux-gnu
 TRIPLE.linux-s390x := s390x-linux-gnu
+TRIPLE.linux-loong64 := loongarch64-linux-gnu
 TRIPLE := ${TRIPLE.${OS}-${ARCH}}
 
 # If you want to build AND push all containers, see the 'all-push' rule.
@@ -84,16 +79,8 @@ all-push: all-container-registry push-manifest
 push-manifest: SHELL:=/bin/bash
 push-manifest:
 	docker manifest create --amend $(IMAGE):$(TAG) $(shell echo $(ALL_OS_ARCH) | sed -e "s~[^ ]*~$(IMAGE):$(TAG)\-&~g")
-	set -x; for arch in $(ALL_ARCH.linux); do docker manifest annotate --os linux --arch $${arch} ${IMAGE}:${TAG} ${IMAGE}:${TAG}-linux-$${arch}; done
+	set -x; for arch in loong64; do docker manifest annotate --os linux --arch $${arch} ${IMAGE}:${TAG} ${IMAGE}:${TAG}-linux-$${arch}; done
 	# For Windows images, we also need to include the "os.version" in the manifest list, so the Windows node can pull the proper image it needs.
-	set -x; \
-	for arch in $(ALL_ARCH.windows);  do \
-		for osversion in $(ALL_OSVERSIONS.windows); do \
-			docker manifest annotate --os windows --arch $${arch} --os-version $${osversion} ${IMAGE}:${TAG} ${IMAGE}:${TAG}-windows-$${arch}-$${osversion}; \
-		done; \
-	done
-	docker manifest push --purge ${IMAGE}:${TAG}
-
 all-container-docker: $(addprefix sub-container-docker-,$(ALL_OS_ARCH.linux))
 all-container-registry: $(addprefix sub-container-registry-,$(ALL_OS_ARCH))
 
@@ -126,19 +113,6 @@ container: .container-${OS}-$(ARCH)
 .container-linux-$(ARCH): bin/$(BIN)-$(OS)-$(ARCH)
 	docker buildx build --provenance=false --sbom=false --pull --output=type=${OUTPUT_TYPE} --platform ${OS}/$(ARCH) \
 		-t $(IMAGE):$(TAG)-${OS}-$(ARCH) --build-arg BASE=${BASE} --build-arg ARCH=$(ARCH) .
-	touch $@
-
-.container-windows-$(ARCH): SHELL:=/bin/bash
-.container-windows-$(ARCH): $(foreach binary, ${BIN}, bin/${binary}-${OS}-${ARCH})
-	# For Windows images, each "os.version" maps to a specific image "digest" that serves as a base to build corresponding windows-pause image variant.
-	set -x; \
-	image_manifests=$$(docker manifest inspect "${BASE.windows}" | docker run --rm -i ${JQ_IMAGE} '.manifests'); \
-	for osversion in $(ALL_OSVERSIONS.windows); do \
-			digest=$$(echo "$${image_manifests}" | docker run --rm -i ${JQ_IMAGE} '.[]|select(.platform."os.version" | contains("'$${osversion}'")) | .digest' | awk -F\" '{print $$2}'); \
-			base_image=$$(echo "${BASE.windows}" | awk -F: '{print $$1}')@$${digest}; \
-			docker buildx build --provenance=false --sbom=false --pull --output=type=${OUTPUT_TYPE} --platform ${OS}/$(ARCH) \
-							-t $(IMAGE):$(TAG)-${OS}-$(ARCH)-$${osversion} --build-arg BASE=$${base_image} --build-arg ARCH=$(ARCH) -f Dockerfile_windows .; \
-	done; \
 	touch $@
 
 # Useful for testing, not automatically included in container image
